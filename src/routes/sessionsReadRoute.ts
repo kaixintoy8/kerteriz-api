@@ -1,0 +1,121 @@
+import { Router } from "express";
+import { pgPool } from "../db/pg";
+import type { ApiErrorResponse } from "../types/apiContracts";
+
+export const sessionsReadRouter = Router();
+
+sessionsReadRouter.get("/api/sessions", async (req, res) => {
+  const rawUserId = typeof req.query.userId === "string" ? req.query.userId.trim() : "";
+  if (!rawUserId) {
+    const err: ApiErrorResponse = {
+      ok: false,
+      error: {
+        code: "MISSING_USER_ID",
+        message: "'userId' sorgu parametresi zorunludur.",
+      },
+    };
+    res.status(400).json(err);
+    return;
+  }
+
+  const numericUserId = Number(rawUserId);
+  if (!Number.isInteger(numericUserId) || numericUserId <= 0) {
+    res.status(200).json({
+      ok: true,
+      sessions: [],
+      roadVisits: [],
+    });
+    return;
+  }
+
+  try {
+    const sessionsResult = await pgPool.query<{
+      id: string;
+      user_id: number;
+      started_at: string;
+      ended_at: string | null;
+      status: string;
+      distance_meters: number;
+      duration_seconds: number;
+      synced: boolean;
+    }>(
+      `SELECT id, user_id, started_at, ended_at, status, distance_meters, duration_seconds, synced
+       FROM walking_sessions
+       WHERE user_id = $1
+       ORDER BY started_at DESC`,
+      [numericUserId]
+    );
+
+    const sessionRoadsResult = await pgPool.query<{
+      session_id: string;
+      road_segment_id: string;
+    }>(
+      `SELECT srv.session_id, srv.road_segment_id
+       FROM session_road_visits srv
+       JOIN walking_sessions ws ON ws.id = srv.session_id
+       WHERE ws.user_id = $1`,
+      [numericUserId]
+    );
+
+    const roadsBySessionId = new Map<string, string[]>();
+    for (const r of sessionRoadsResult.rows) {
+      const list = roadsBySessionId.get(r.session_id) ?? [];
+      if (!list.includes(r.road_segment_id)) {
+        list.push(r.road_segment_id);
+      }
+      roadsBySessionId.set(r.session_id, list);
+    }
+
+    const visitsResult = await pgPool.query<{
+      road_segment_id: string;
+      road_name: string | null;
+      session_count: string;
+    }>(
+      `SELECT
+         srv.road_segment_id,
+         rs.name AS road_name,
+         COUNT(DISTINCT srv.session_id)::text AS session_count
+       FROM session_road_visits srv
+       JOIN walking_sessions ws ON ws.id = srv.session_id
+       LEFT JOIN road_segments rs ON rs.id = srv.road_segment_id
+       WHERE ws.user_id = $1
+       GROUP BY srv.road_segment_id, rs.name
+       ORDER BY srv.road_segment_id ASC`,
+      [numericUserId]
+    );
+
+    const sessions = sessionsResult.rows.map((row) => ({
+      id: row.id,
+      userId: String(row.user_id),
+      startedAt: new Date(row.started_at).toISOString(),
+      endedAt: row.ended_at ? new Date(row.ended_at).toISOString() : undefined,
+      status: row.status,
+      distanceMeters: Number(row.distance_meters) || 0,
+      durationSeconds: Number(row.duration_seconds) || 0,
+      synced: Boolean(row.synced),
+      matchedRoadIds: roadsBySessionId.get(row.id) ?? [],
+    }));
+
+    const roadVisits = visitsResult.rows.map((row) => ({
+      roadSegmentId: row.road_segment_id,
+      roadName: row.road_name ?? undefined,
+      sessionCount: Number(row.session_count) || 1,
+    }));
+
+    res.status(200).json({
+      ok: true,
+      sessions,
+      roadVisits,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Oturumlar okunurken hata oluştu.";
+    const apiErr: ApiErrorResponse = {
+      ok: false,
+      error: {
+        code: "PG_READ_ERROR",
+        message,
+      },
+    };
+    res.status(500).json(apiErr);
+  }
+});

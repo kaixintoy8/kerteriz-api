@@ -1,11 +1,14 @@
 import { Router } from "express";
 import { pgPool } from "../db/pg";
+import { requireAuthUser } from "./authRoute";
 import type { ApiErrorResponse } from "../types/apiContracts";
 
 export const sessionsReadRouter = Router();
 
-sessionsReadRouter.get("/api/sessions", async (req, res) => {
+sessionsReadRouter.get("/api/sessions", requireAuthUser, async (req, res) => {
+  const authUser = res.locals.authUser as { userId: number; username: string };
   const rawUserId = typeof req.query.userId === "string" ? req.query.userId.trim() : "";
+
   if (!rawUserId) {
     const err: ApiErrorResponse = {
       ok: false,
@@ -20,11 +23,26 @@ sessionsReadRouter.get("/api/sessions", async (req, res) => {
 
   const numericUserId = Number(rawUserId);
   if (!Number.isInteger(numericUserId) || numericUserId <= 0) {
-    res.status(200).json({
-      ok: true,
-      sessions: [],
-      roadVisits: [],
-    });
+    const err: ApiErrorResponse = {
+      ok: false,
+      error: {
+        code: "INVALID_USER_ID",
+        message: "Geçerli bir sayısal 'userId' parametresi zorunludur.",
+      },
+    };
+    res.status(400).json(err);
+    return;
+  }
+
+  if (numericUserId !== authUser.userId) {
+    const err: ApiErrorResponse = {
+      ok: false,
+      error: {
+        code: "FORBIDDEN_USER_SCOPE",
+        message: "Başka bir kullanıcının oturumlarına erişilemez.",
+      },
+    };
+    res.status(403).json(err);
     return;
   }
 

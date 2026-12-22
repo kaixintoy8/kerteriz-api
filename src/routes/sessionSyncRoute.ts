@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { pgPool } from "../db/pg";
+import { requireAuthUser } from "./authRoute";
 import type {
   ApiErrorResponse,
   SyncSessionRequest,
@@ -8,7 +9,15 @@ import type {
 
 export const sessionSyncRouter = Router();
 
-sessionSyncRouter.post("/api/sessions/sync", async (req, res) => {
+const ALLOWED_STATUSES = new Set(["active", "paused", "completed", "finished"]);
+
+function isValidIsoDate(value: unknown): value is string {
+  if (typeof value !== "string" || !value.trim()) return false;
+  return Number.isFinite(Date.parse(value));
+}
+
+sessionSyncRouter.post("/api/sessions/sync", requireAuthUser, async (req, res) => {
+  const authUser = res.locals.authUser as { userId: number; username: string };
   const body = req.body as Partial<SyncSessionRequest> | undefined;
 
   if (!body || typeof body.idempotencyKey !== "string" || body.idempotencyKey.trim().length === 0) {
@@ -17,18 +26,6 @@ sessionSyncRouter.post("/api/sessions/sync", async (req, res) => {
       error: {
         code: "MISSING_IDEMPOTENCY_KEY",
         message: "'idempotencyKey' alanı zorunludur.",
-      },
-    };
-    res.status(400).json(err);
-    return;
-  }
-
-  if (!body.userId || typeof body.userId !== "string" || body.userId.trim().length === 0) {
-    const err: ApiErrorResponse = {
-      ok: false,
-      error: {
-        code: "MISSING_USER_ID",
-        message: "'userId' alanı zorunludur.",
       },
     };
     res.status(400).json(err);
@@ -47,9 +44,59 @@ sessionSyncRouter.post("/api/sessions/sync", async (req, res) => {
     return;
   }
 
+  if (!isValidIsoDate(body.session.startedAt)) {
+    const err: ApiErrorResponse = {
+      ok: false,
+      error: {
+        code: "INVALID_STARTED_AT",
+        message: "Geçerli bir 'session.startedAt' tarihi zorunludur.",
+      },
+    };
+    res.status(400).json(err);
+    return;
+  }
+
+  if (body.session.endedAt !== undefined && body.session.endedAt !== null && !isValidIsoDate(body.session.endedAt)) {
+    const err: ApiErrorResponse = {
+      ok: false,
+      error: {
+        code: "INVALID_ENDED_AT",
+        message: "'session.endedAt' geçerli bir tarih olmalıdır.",
+      },
+    };
+    res.status(400).json(err);
+    return;
+  }
+
+  const rawStatus = typeof body.session.status === "string" ? body.session.status.trim() : "completed";
+  if (!ALLOWED_STATUSES.has(rawStatus)) {
+    const err: ApiErrorResponse = {
+      ok: false,
+      error: {
+        code: "INVALID_SESSION_STATUS",
+        message: "Geçersiz 'session.status' değeri.",
+      },
+    };
+    res.status(400).json(err);
+    return;
+  }
+
+  const requestedUserId = typeof body.userId === "string" ? body.userId.trim() : "";
+  if (requestedUserId && /^\d+$/.test(requestedUserId) && Number(requestedUserId) !== authUser.userId) {
+    const err: ApiErrorResponse = {
+      ok: false,
+      error: {
+        code: "FORBIDDEN_USER_SCOPE",
+        message: "Başka bir kullanıcı adına oturum senkronize edilemez.",
+      },
+    };
+    res.status(403).json(err);
+    return;
+  }
+
   const key = body.idempotencyKey.trim();
-  const rawUserId = body.userId.trim();
   const sessionId = body.session.id.trim();
+  const numericUserId = authUser.userId;
   const roads = Array.isArray(body.matchedRoads) ? body.matchedRoads : [];
 
   const uniqueRoadsMap = new Map<string, { roadSegmentId: string; roadName?: string }>();
@@ -70,16 +117,30 @@ sessionSyncRouter.post("/api/sessions/sync", async (req, res) => {
     await client.query("BEGIN");
 
     const existingKey = await client.query<{
+      user_id: number;
       session_id: string;
       accepted_roads_count: number;
     }>(
-      `SELECT session_id, accepted_roads_count
+      `SELECT user_id, session_id, accepted_roads_count
        FROM sync_idempotency
        WHERE idempotency_key = $1`,
       [key]
     );
 
     if (existingKey.rows.length > 0) {
+      if (existingKey.rows[0].user_id !== numericUserId) {
+        await client.query("ROLLBACK");
+        const err: ApiErrorResponse = {
+          ok: false,
+          error: {
+            code: "IDEMPOTENCY_KEY_CONFLICT",
+            message: "Bu idempotencyKey başka bir kullanıcıya ait.",
+          },
+        };
+        res.status(409).json(err);
+        return;
+      }
+
       await client.query("COMMIT");
       const dup: SyncSessionResponse = {
         ok: true,
@@ -92,37 +153,6 @@ sessionSyncRouter.post("/api/sessions/sync", async (req, res) => {
       return;
     }
 
-    // userId sayısal bir ID değilse (örneğin uygulama içi kimlik veya UID ise) tutarlı bir kullanıcı kaydı sağla
-    let numericUserId: number;
-    if (/^\d+$/.test(rawUserId)) {
-      numericUserId = Number(rawUserId);
-      const userCheck = await client.query<{ id: number }>(
-        `SELECT id FROM users WHERE id = $1`,
-        [numericUserId]
-      );
-      if (userCheck.rows.length === 0) {
-        const fallbackUsername = `user_${numericUserId}`;
-        const upserted = await client.query<{ id: number }>(
-          `INSERT INTO users (username, password_hash)
-           VALUES ($1, 'api_synced_user')
-           ON CONFLICT (username) DO UPDATE SET username = EXCLUDED.username
-           RETURNING id`,
-          [fallbackUsername]
-        );
-        numericUserId = upserted.rows[0].id;
-      }
-    } else {
-      const safeUsername = rawUserId.slice(0, 50);
-      const upserted = await client.query<{ id: number }>(
-        `INSERT INTO users (username, password_hash)
-         VALUES ($1, 'api_synced_user')
-         ON CONFLICT (username) DO UPDATE SET username = EXCLUDED.username
-         RETURNING id`,
-        [safeUsername]
-      );
-      numericUserId = upserted.rows[0].id;
-    }
-
     await client.query(
       `INSERT INTO walking_sessions (
          id, user_id, started_at, ended_at, status, distance_meters, duration_seconds, synced
@@ -133,15 +163,16 @@ sessionSyncRouter.post("/api/sessions/sync", async (req, res) => {
          status = EXCLUDED.status,
          distance_meters = EXCLUDED.distance_meters,
          duration_seconds = EXCLUDED.duration_seconds,
-         synced = TRUE`,
+         synced = TRUE
+       WHERE walking_sessions.user_id = $2`,
       [
         sessionId,
         numericUserId,
         body.session.startedAt,
         body.session.endedAt ?? null,
-        body.session.status,
-        Number(body.session.distanceMeters ?? 0),
-        Math.max(0, Math.floor(Number(body.session.durationSeconds ?? 0))),
+        rawStatus,
+        Math.max(0, Number(body.session.distanceMeters ?? 0) || 0),
+        Math.max(0, Math.floor(Number(body.session.durationSeconds ?? 0) || 0)),
       ]
     );
 

@@ -23,8 +23,56 @@ interface NominatimReverseResponse {
   address?: NominatimAddress;
 }
 
-const matchCache = new Map<string, MatchedRoadSegment | null>();
+interface CacheEntry {
+  value: MatchedRoadSegment | null;
+  expiresAt: number;
+}
+
+const matchCache = new Map<string, CacheEntry>();
 const MAX_POINTS_PER_REQUEST = 120;
+const MAX_CACHE_SIZE = 2000;
+const HIT_TTL_MS = 24 * 60 * 60 * 1000;
+const MISS_TTL_MS = 10 * 60 * 1000;
+
+function getCachedMatch(key: string): MatchedRoadSegment | null | undefined {
+  const entry = matchCache.get(key);
+  if (!entry) return undefined;
+
+  if (Date.now() >= entry.expiresAt) {
+    matchCache.delete(key);
+    return undefined;
+  }
+
+  matchCache.delete(key);
+  matchCache.set(key, entry);
+  return entry.value;
+}
+
+function setCachedMatch(key: string, value: MatchedRoadSegment | null): void {
+  const ttlMs = value ? HIT_TTL_MS : MISS_TTL_MS;
+  const entry: CacheEntry = {
+    value,
+    expiresAt: Date.now() + ttlMs,
+  };
+
+  if (matchCache.has(key)) {
+    matchCache.delete(key);
+  } else {
+    const now = Date.now();
+    for (const [k, v] of matchCache.entries()) {
+      if (v.expiresAt <= now) {
+        matchCache.delete(k);
+      }
+    }
+    while (matchCache.size >= MAX_CACHE_SIZE) {
+      const oldestKey = matchCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      matchCache.delete(oldestKey);
+    }
+  }
+
+  matchCache.set(key, entry);
+}
 
 function isValidGpsPoint(pt: unknown): pt is ApiGpsPoint {
   if (!pt || typeof pt !== "object") return false;
@@ -64,8 +112,9 @@ function normalizeRoadSegmentId(roadName: string): string {
 
 async function resolveRoadForPoint(point: ApiGpsPoint): Promise<MatchedRoadSegment | null> {
   const key = buildCellKey(point.latitude, point.longitude);
-  if (matchCache.has(key)) {
-    return matchCache.get(key) ?? null;
+  const cached = getCachedMatch(key);
+  if (cached !== undefined) {
+    return cached;
   }
 
   try {
@@ -84,7 +133,7 @@ async function resolveRoadForPoint(point: ApiGpsPoint): Promise<MatchedRoadSegme
     });
 
     if (!response.ok) {
-      matchCache.set(key, null);
+      setCachedMatch(key, null);
       return null;
     }
 
@@ -100,7 +149,7 @@ async function resolveRoadForPoint(point: ApiGpsPoint): Promise<MatchedRoadSegme
       addr?.residential;
 
     if (!rawName || !rawName.trim()) {
-      matchCache.set(key, null);
+      setCachedMatch(key, null);
       return null;
     }
 
@@ -110,10 +159,10 @@ async function resolveRoadForPoint(point: ApiGpsPoint): Promise<MatchedRoadSegme
       roadName: cleanName,
     };
 
-    matchCache.set(key, matched);
+    setCachedMatch(key, matched);
     return matched;
   } catch {
-    matchCache.set(key, null);
+    setCachedMatch(key, null);
     return null;
   }
 }

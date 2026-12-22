@@ -1,6 +1,7 @@
-import { Pool } from "pg";
+import { Pool,types } from "pg";
 import dotenv from "dotenv";
 
+types.setTypeParser(1082, (val: string) => val);
 dotenv.config();
 
 export const pgPool = new Pool({

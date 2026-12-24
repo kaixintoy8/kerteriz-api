@@ -127,31 +127,29 @@ sessionSyncRouter.post("/api/sessions/sync", requireAuthUser, async (req, res) =
       [key]
     );
 
-    if (existingKey.rows.length > 0) {
-      if (existingKey.rows[0].user_id !== numericUserId) {
-        await client.query("ROLLBACK");
-        const err: ApiErrorResponse = {
-          ok: false,
-          error: {
-            code: "IDEMPOTENCY_KEY_CONFLICT",
-            message: "Bu idempotencyKey başka bir kullanıcıya ait.",
-          },
-        };
-        res.status(409).json(err);
-        return;
-      }
+    const isDuplicate = existingKey.rows.length > 0;
 
-      await client.query("COMMIT");
-      const dup: SyncSessionResponse = {
-        ok: true,
-        idempotencyKey: key,
-        sessionId: existingKey.rows[0].session_id,
-        duplicate: true,
-        acceptedRoadsCount: existingKey.rows[0].accepted_roads_count,
-      };
-      res.status(200).json(dup);
-      return;
-    }
+if (isDuplicate) {
+  const existing = existingKey.rows[0];
+
+  if (
+    existing.user_id !== numericUserId ||
+    existing.session_id !== sessionId
+  ) {
+    await client.query("ROLLBACK");
+
+    const err: ApiErrorResponse = {
+      ok: false,
+      error: {
+        code: "IDEMPOTENCY_KEY_CONFLICT",
+        message: "Bu idempotencyKey başka bir kullanıcıya veya oturuma ait.",
+      },
+    };
+
+    res.status(409).json(err);
+    return;
+  }
+}
 
     await client.query(
       `INSERT INTO walking_sessions (
@@ -175,6 +173,49 @@ sessionSyncRouter.post("/api/sessions/sync", requireAuthUser, async (req, res) =
         Math.max(0, Math.floor(Number(body.session.durationSeconds ?? 0) || 0)),
       ]
     );
+    const gpsPoints = Array.isArray(body.points) ? body.points : [];
+
+for (const point of gpsPoints) {
+  if (
+    !point ||
+    typeof point.id !== "string" ||
+    typeof point.latitude !== "number" ||
+    typeof point.longitude !== "number" ||
+    !isValidIsoDate(point.timestamp)
+  ) {
+    continue;
+  }
+
+  if (
+    point.latitude < -90 ||
+    point.latitude > 90 ||
+    point.longitude < -180 ||
+    point.longitude > 180
+  ) {
+    continue;
+  }
+
+  await client.query(
+    `INSERT INTO gps_points (
+       session_id,
+       client_point_id,
+       latitude,
+       longitude,
+       recorded_at,
+       accuracy_meters
+     )
+     VALUES ($1, $2, $3, $4, $5::timestamptz, $6)
+     ON CONFLICT (session_id, client_point_id) DO NOTHING`,
+    [
+      sessionId,
+      point.id,
+      point.latitude,
+      point.longitude,
+      point.timestamp,
+      point.accuracyMeters ?? null,
+    ]
+  );
+}
 
     for (const road of uniqueRoadsMap.values()) {
       await client.query(
@@ -193,13 +234,15 @@ sessionSyncRouter.post("/api/sessions/sync", requireAuthUser, async (req, res) =
       );
     }
 
-    await client.query(
-      `INSERT INTO sync_idempotency (
-         idempotency_key, user_id, session_id, accepted_roads_count
-       )
-       VALUES ($1, $2, $3, $4)`,
-      [key, numericUserId, sessionId, uniqueRoadsMap.size]
-    );
+    if (!isDuplicate) {
+  await client.query(
+    `INSERT INTO sync_idempotency (
+       idempotency_key, user_id, session_id, accepted_roads_count
+     )
+     VALUES ($1, $2, $3, $4)`,
+    [key, numericUserId, sessionId, uniqueRoadsMap.size]
+  );
+}
 
     await client.query("COMMIT");
 

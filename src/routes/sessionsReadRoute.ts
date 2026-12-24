@@ -75,6 +75,53 @@ sessionsReadRouter.get("/api/sessions", requireAuthUser, async (req, res) => {
       [numericUserId]
     );
 
+    const gpsPointsResult = await pgPool.query<{
+  id: string;
+  session_id: string;
+  latitude: number;
+  longitude: number;
+  recorded_at: string;
+  accuracy_meters: number | null;
+}>(
+  `SELECT
+     COALESCE(client_point_id, id::text) AS id,
+     session_id,
+     latitude,
+     longitude,
+     recorded_at,
+     accuracy_meters
+   FROM gps_points
+   WHERE session_id IN (
+     SELECT id FROM walking_sessions WHERE user_id = $1
+   )
+   ORDER BY recorded_at ASC`,
+  [numericUserId]
+);
+
+const pointsBySessionId: Record<string, {
+  id: string;
+  sessionId: string;
+  latitude: number;
+  longitude: number;
+  timestamp: string;
+  accuracyMeters: number;
+}[]> = {};
+
+for (const point of gpsPointsResult.rows) {
+  if (!pointsBySessionId[point.session_id]) {
+    pointsBySessionId[point.session_id] = [];
+  }
+
+  pointsBySessionId[point.session_id].push({
+    id: point.id,
+    sessionId: point.session_id,
+    latitude: Number(point.latitude),
+    longitude: Number(point.longitude),
+    timestamp: new Date(point.recorded_at).toISOString(),
+    accuracyMeters: Number(point.accuracy_meters) || 0,
+  });
+}
+
     const roadsBySessionId = new Map<string, string[]>();
     for (const r of sessionRoadsResult.rows) {
       const list = roadsBySessionId.get(r.session_id) ?? [];
@@ -120,11 +167,12 @@ sessionsReadRouter.get("/api/sessions", requireAuthUser, async (req, res) => {
       sessionCount: Number(row.session_count) || 1,
     }));
 
-    res.status(200).json({
-      ok: true,
-      sessions,
-      roadVisits,
-    });
+  res.status(200).json({
+    ok: true,
+    sessions,
+    roadVisits,
+    pointsBySessionId,
+  });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Oturumlar okunurken hata oluştu.";
     const apiErr: ApiErrorResponse = {

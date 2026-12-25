@@ -1,3 +1,4 @@
+import { saveGpsFallbackSegments } from "../services/gpsSegmentService";
 import { Router } from "express";
 import { pgPool } from "../db/pg";
 import { requireAuthUser } from "./authRoute";
@@ -149,6 +150,19 @@ if (isDuplicate) {
     res.status(409).json(err);
     return;
   }
+
+  await client.query("COMMIT");
+
+  const response: SyncSessionResponse = {
+    ok: true,
+    idempotencyKey: key,
+    sessionId,
+    duplicate: true,
+    acceptedRoadsCount: existing.accepted_roads_count,
+  };
+
+  res.status(200).json(response);
+  return;
 }
 
     await client.query(
@@ -219,6 +233,31 @@ for (const point of gpsPoints) {
     ]
   );
 }
+    // GPS noktalarından yol segmentleri oluştur ve oturumla ilişkilendir.
+    const savedGpsSegments = await saveGpsFallbackSegments(
+      client,
+      gpsPoints.map((point) => ({
+        latitude: point.latitude,
+        longitude: point.longitude,
+        accuracyMeters: point.accuracyMeters,
+        timestamp: point.timestamp,
+      }))
+    );
+
+    for (const segment of savedGpsSegments) {
+      await client.query(
+        `
+        INSERT INTO session_road_subsegments (
+          session_id,
+          road_subsegment_id
+        )
+        VALUES ($1, $2)
+        ON CONFLICT (session_id, road_subsegment_id)
+        DO NOTHING
+        `,
+        [sessionId, segment.roadSubsegmentId]
+      );
+    }
 
     for (const road of uniqueRoadsMap.values()) {
       await client.query(
@@ -237,15 +276,13 @@ for (const point of gpsPoints) {
       );
     }
 
-    if (!isDuplicate) {
-  await client.query(
-    `INSERT INTO sync_idempotency (
-       idempotency_key, user_id, session_id, accepted_roads_count
-     )
-     VALUES ($1, $2, $3, $4)`,
-    [key, numericUserId, sessionId, uniqueRoadsMap.size]
-  );
-}
+    await client.query(
+  `INSERT INTO sync_idempotency (
+     idempotency_key, user_id, session_id, accepted_roads_count
+   )
+   VALUES ($1, $2, $3, $4)`,
+  [key, numericUserId, sessionId, uniqueRoadsMap.size]
+);
 
     await client.query("COMMIT");
 

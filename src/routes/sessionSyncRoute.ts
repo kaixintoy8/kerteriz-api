@@ -152,27 +152,30 @@ if (isDuplicate) {
 }
 
     await client.query(
-      `INSERT INTO walking_sessions (
-         id, user_id, started_at, ended_at, status, distance_meters, duration_seconds, synced
-       )
-       VALUES ($1, $2, $3::timestamptz, $4::timestamptz, $5, $6, $7, TRUE)
-       ON CONFLICT (id) DO UPDATE SET
-         ended_at = COALESCE(EXCLUDED.ended_at, walking_sessions.ended_at),
-         status = EXCLUDED.status,
-         distance_meters = EXCLUDED.distance_meters,
-         duration_seconds = EXCLUDED.duration_seconds,
-         synced = TRUE
-       WHERE walking_sessions.user_id = $2`,
-      [
-        sessionId,
-        numericUserId,
-        body.session.startedAt,
-        body.session.endedAt ?? null,
-        rawStatus,
-        Math.max(0, Number(body.session.distanceMeters ?? 0) || 0),
-        Math.max(0, Math.floor(Number(body.session.durationSeconds ?? 0) || 0)),
-      ]
-    );
+    `INSERT INTO walking_sessions (
+      id, user_id, started_at, ended_at, status,
+      distance_meters, duration_seconds, synced, title
+    )
+    VALUES ($1, $2, $3::timestamptz, $4::timestamptz, $5, $6, $7, TRUE, $8)
+    ON CONFLICT (id) DO UPDATE SET
+      ended_at = COALESCE(EXCLUDED.ended_at, walking_sessions.ended_at),
+      status = EXCLUDED.status,
+      distance_meters = EXCLUDED.distance_meters,
+      duration_seconds = EXCLUDED.duration_seconds,
+      synced = TRUE,
+      title = COALESCE(EXCLUDED.title, walking_sessions.title)
+    WHERE walking_sessions.user_id = $2`,
+    [
+      sessionId,
+      numericUserId,
+      body.session.startedAt,
+      body.session.endedAt ?? null,
+      rawStatus,
+      Math.max(0, Number(body.session.distanceMeters ?? 0) || 0),
+      Math.max(0, Math.floor(Number(body.session.durationSeconds ?? 0) || 0)),
+      body.session.title?.trim() || null,
+    ]
+  );
     const gpsPoints = Array.isArray(body.points) ? body.points : [];
 
 for (const point of gpsPoints) {

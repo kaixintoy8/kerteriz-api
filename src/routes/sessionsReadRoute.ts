@@ -56,8 +56,9 @@ sessionsReadRouter.get("/api/sessions", requireAuthUser, async (req, res) => {
       distance_meters: number;
       duration_seconds: number;
       synced: boolean;
+      title: string | null;
     }>(
-      `SELECT id, user_id, started_at, ended_at, status, distance_meters, duration_seconds, synced
+      `SELECT id, user_id, started_at, ended_at, status, distance_meters, duration_seconds, synced, title
        FROM walking_sessions
        WHERE user_id = $1
        ORDER BY started_at DESC`,
@@ -152,6 +153,7 @@ for (const point of gpsPointsResult.rows) {
     const sessions = sessionsResult.rows.map((row) => ({
       id: row.id,
       userId: String(row.user_id),
+      title: row.title ?? undefined,
       startedAt: new Date(row.started_at).toISOString(),
       endedAt: row.ended_at ? new Date(row.ended_at).toISOString() : undefined,
       status: row.status,
@@ -183,5 +185,64 @@ for (const point of gpsPointsResult.rows) {
       },
     };
     res.status(500).json(apiErr);
+  }
+});
+sessionsReadRouter.patch("/api/sessions/:id", requireAuthUser, async (req, res) => {
+  const authUser = res.locals.authUser as { userId: number; username: string };
+  const sessionId = req.params.id;
+  const title = typeof req.body?.title === "string"
+    ? req.body.title.trim()
+    : "";
+
+  if (!title || title.length > 100) {
+    res.status(400).json({
+      ok: false,
+      error: {
+        code: "INVALID_SESSION_TITLE",
+        message: "Oturum adı boş olamaz ve 100 karakteri geçemez.",
+      },
+    });
+    return;
+  }
+
+  try {
+    const result = await pgPool.query(
+      `UPDATE walking_sessions
+       SET title = $1
+       WHERE id = $2 AND user_id = $3
+       RETURNING id, title`,
+      [title, sessionId, authUser.userId]
+    );
+
+    if (result.rowCount === 0) {
+      res.status(404).json({
+        ok: false,
+        error: {
+          code: "SESSION_NOT_FOUND",
+          message: "Oturum bulunamadı.",
+        },
+      });
+      return;
+    }
+
+    res.status(200).json({
+      ok: true,
+      session: {
+        id: result.rows[0].id,
+        title: result.rows[0].title,
+      },
+    });
+  } catch (err) {
+    const message = err instanceof Error
+      ? err.message
+      : "Oturum adı güncellenirken hata oluştu.";
+
+    res.status(500).json({
+      ok: false,
+      error: {
+        code: "SESSION_UPDATE_ERROR",
+        message,
+      },
+    });
   }
 });

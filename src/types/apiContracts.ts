@@ -35,6 +35,7 @@ export interface MatchPointsResponse {
 
 export interface SyncSessionInput {
   id: string;
+  title?: string;
   userId?: string;
   startedAt: string;
   endedAt?: string;

@@ -199,6 +199,37 @@ for (const point of gpsPointsResult.rows) {
       [numericUserId]
     );
 
+    const roadGeometriesResult = await pgPool.query<{
+      road_segment_id: string;
+      road_name: string | null;
+      geometry: unknown;
+    }>(
+      `WITH visited_ways AS (
+        SELECT DISTINCT rs.osm_way_id
+        FROM session_road_subsegments srs
+        JOIN walking_sessions ws ON ws.id = srs.session_id
+        JOIN road_subsegments rs ON rs.id = srs.road_subsegment_id
+        WHERE ws.user_id = $1
+          AND rs.source = 'openstreetmap'
+          AND rs.osm_way_id IS NOT NULL
+      )
+      SELECT
+        'osm:' || rs.osm_way_id::text AS road_segment_id,
+        MIN(rs.road_name) AS road_name,
+        ST_AsGeoJSON(ST_LineMerge(ST_Collect(rs.geom)))::json AS geometry
+      FROM road_subsegments rs
+      JOIN visited_ways vw ON vw.osm_way_id = rs.osm_way_id
+      WHERE rs.source = 'openstreetmap'
+      GROUP BY rs.osm_way_id`,
+      [numericUserId]
+    );
+
+    const roadGeometries = roadGeometriesResult.rows.map((row) => ({
+      roadSegmentId: row.road_segment_id,
+      roadName: row.road_name ?? undefined,
+      geometry: row.geometry,
+    }));
+
 
     const sessions = sessionsResult.rows.map((row) => ({
       id: row.id,
@@ -224,6 +255,7 @@ for (const point of gpsPointsResult.rows) {
     sessions,
     roadVisits,
     pointsBySessionId,
+    roadGeometries,
   });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Oturumlar okunurken hata oluştu.";

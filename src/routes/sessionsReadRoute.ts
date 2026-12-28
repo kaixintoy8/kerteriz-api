@@ -66,15 +66,27 @@ sessionsReadRouter.get("/api/sessions", requireAuthUser, async (req, res) => {
     );
 
     const sessionRoadsResult = await pgPool.query<{
-      session_id: string;
-      road_segment_id: string;
-    }>(
-      `SELECT srv.session_id, srv.road_segment_id
-       FROM session_road_visits srv
-       JOIN walking_sessions ws ON ws.id = srv.session_id
-       WHERE ws.user_id = $1`,
-      [numericUserId]
-    );
+    session_id: string;
+    road_segment_id: string;
+  }>(
+    `SELECT
+      srv.session_id,
+      'legacy:' || srv.road_segment_id::text AS road_segment_id
+    FROM session_road_visits srv
+    JOIN walking_sessions ws ON ws.id = srv.session_id
+    WHERE ws.user_id = $1
+
+    UNION ALL
+
+    SELECT
+      srs.session_id,
+      'gps:' || rs.id::text AS road_segment_id
+    FROM session_road_subsegments srs
+    JOIN walking_sessions ws ON ws.id = srs.session_id
+    JOIN road_subsegments rs ON rs.id = srs.road_subsegment_id
+    WHERE ws.user_id = $1`,
+    [numericUserId]
+  );
 
     const gpsPointsResult = await pgPool.query<{
   id: string;
@@ -137,16 +149,34 @@ for (const point of gpsPointsResult.rows) {
       road_name: string | null;
       session_count: string;
     }>(
-      `SELECT
-         srv.road_segment_id,
-         rs.name AS road_name,
-         COUNT(DISTINCT srv.session_id)::text AS session_count
-       FROM session_road_visits srv
-       JOIN walking_sessions ws ON ws.id = srv.session_id
-       LEFT JOIN road_segments rs ON rs.id = srv.road_segment_id
-       WHERE ws.user_id = $1
-       GROUP BY srv.road_segment_id, rs.name
-       ORDER BY srv.road_segment_id ASC`,
+      `WITH all_visits AS (
+        SELECT
+          srv.session_id,
+          'legacy:' || srv.road_segment_id::text AS road_segment_id,
+          rs.name AS road_name
+        FROM session_road_visits srv
+        JOIN walking_sessions ws ON ws.id = srv.session_id
+        LEFT JOIN road_segments rs ON rs.id = srv.road_segment_id
+        WHERE ws.user_id = $1
+
+        UNION ALL
+
+        SELECT
+          srs.session_id,
+          'gps:' || rs.id::text AS road_segment_id,
+          rs.road_name AS road_name
+        FROM session_road_subsegments srs
+        JOIN walking_sessions ws ON ws.id = srs.session_id
+        JOIN road_subsegments rs ON rs.id = srs.road_subsegment_id
+        WHERE ws.user_id = $1
+      )
+      SELECT
+        road_segment_id,
+        road_name,
+        COUNT(DISTINCT session_id)::text AS session_count
+      FROM all_visits
+      GROUP BY road_segment_id, road_name
+      ORDER BY road_segment_id ASC`,
       [numericUserId]
     );
 

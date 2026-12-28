@@ -1,4 +1,5 @@
 import { saveGpsFallbackSegments } from "../services/gpsSegmentService";
+import { matchGpsRoute } from "../services/roadMatchingService";
 import { Router } from "express";
 import { pgPool } from "../db/pg";
 import { requireAuthUser } from "./authRoute";
@@ -231,6 +232,32 @@ for (const point of gpsPoints) {
       point.timestamp,
       point.accuracyMeters ?? null,
     ]
+  );
+}
+
+// GPS rotasını OSM yol parçalarıyla eşleştir.
+const matchedOsmSegments = await matchGpsRoute(
+  gpsPoints.map((point) => ({
+    latitude: point.latitude,
+    longitude: point.longitude,
+    accuracyMeters: point.accuracyMeters,
+    timestamp: point.timestamp,
+  })),
+  client
+);
+
+for (const segment of matchedOsmSegments) {
+  await client.query(
+    `
+    INSERT INTO session_road_subsegments (
+      session_id,
+      road_subsegment_id
+    )
+    VALUES ($1, $2)
+    ON CONFLICT (session_id, road_subsegment_id)
+    DO NOTHING
+    `,
+    [sessionId, segment.roadSubsegmentId]
   );
 }
     // GPS noktalarından yol segmentleri oluştur ve oturumla ilişkilendir.

@@ -136,60 +136,140 @@ export async function matchGpsRoute(
   points: RoadMatchPoint[],
   client: PoolClient
 ): Promise<RoadMatchResult[]> {
-  const orderedPoints = [...points].sort(
-    (a, b) =>
-      new Date(a.timestamp).getTime() -
-      new Date(b.timestamp).getTime()
-  );
+  const orderedPoints = [...points]
+    .filter((point) =>
+      Number.isFinite(point.latitude) &&
+      Number.isFinite(point.longitude) &&
+      point.latitude >= -90 &&
+      point.latitude <= 90 &&
+      point.longitude >= -180 &&
+      point.longitude <= 180 &&
+      Number.isFinite(point.accuracyMeters) &&
+      point.accuracyMeters >= 0 &&
+      point.accuracyMeters <= 25 &&
+      Number.isFinite(Date.parse(point.timestamp))
+    )
+    .sort(
+      (a, b) =>
+        Date.parse(a.timestamp) - Date.parse(b.timestamp)
+    );
 
   const matchedSegments = new Map<string, RoadMatchResult>();
+  const wayHitCounts = new Map<string, number>();
+
+  let previousPoint: RoadMatchPoint | null = null;
   let previousSelected: RoadMatchResult | null = null;
 
-  for (let i = 0; i < orderedPoints.length; i++) {
-    const currentPoint = orderedPoints[i];
+  const toRadians = (degrees: number) => (degrees * Math.PI) / 180;
 
-    const candidates = await findNearbyRoadSegments(currentPoint, client);
-    
-    if (candidates.length === 0) {
+  const calculateDistanceMeters = (
+    a: RoadMatchPoint,
+    b: RoadMatchPoint
+  ): number => {
+    const earthRadius = 6371000;
+    const lat1 = toRadians(a.latitude);
+    const lat2 = toRadians(b.latitude);
+    const deltaLat = toRadians(b.latitude - a.latitude);
+    const deltaLon = toRadians(b.longitude - a.longitude);
+
+    const h =
+      Math.sin(deltaLat / 2) ** 2 +
+      Math.cos(lat1) *
+        Math.cos(lat2) *
+        Math.sin(deltaLon / 2) ** 2;
+
+    return 2 * earthRadius * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+  };
+
+  for (const currentPoint of orderedPoints) {
+    if (!previousPoint) {
+      previousPoint = currentPoint;
       continue;
     }
 
-    let selectedCandidate: RoadMatchResult;
+    const elapsedSeconds =
+      (Date.parse(currentPoint.timestamp) -
+        Date.parse(previousPoint.timestamp)) / 1000;
 
-    if (i > 0) {
-      const previousPoint = orderedPoints[i - 1];
+    const movementMeters = calculateDistanceMeters(
+      previousPoint,
+      currentPoint
+    );
 
-      const movementBearing = calculateBearing(
-        previousPoint,
-        currentPoint
+    if (
+      elapsedSeconds <= 0 ||
+      elapsedSeconds > 30 ||
+      movementMeters < 1.5 ||
+      movementMeters > 50
+    ) {
+      previousPoint = currentPoint;
+      previousSelected = null;
+      continue;
+    }
+
+    const candidates = await findNearbyRoadSegments(
+      currentPoint,
+      client
+    );
+
+    if (candidates.length === 0) {
+      previousPoint = currentPoint;
+      previousSelected = null;
+      continue;
+    }
+
+    const movementBearing = calculateBearing(
+      previousPoint,
+      currentPoint
+    );
+
+    const rankedCandidates = rankRoadCandidates(
+      candidates,
+      movementBearing
+    );
+
+    const selectedCandidate = [...rankedCandidates].sort((a, b) => {
+      const aContinuityPenalty =
+        previousSelected?.osmWayId &&
+        a.osmWayId === previousSelected.osmWayId
+          ? 0
+          : 8;
+
+      const bContinuityPenalty =
+        previousSelected?.osmWayId &&
+        b.osmWayId === previousSelected.osmWayId
+          ? 0
+          : 8;
+
+      return (
+        a.distanceMeters * 2 + aContinuityPenalty -
+        (b.distanceMeters * 2 + bContinuityPenalty)
       );
+    })[0];
 
-      const rankedCandidates = rankRoadCandidates(
-        candidates,
-        movementBearing
-      );
+    if (selectedCandidate) {
+      const wayId = selectedCandidate.osmWayId;
 
-      if (previousSelected) {
-        const sameWayCandidate = rankedCandidates.find(
-          (candidate) =>
-            candidate.osmWayId === previousSelected?.osmWayId &&
-            candidate.osmWayId !== null
+      if (wayId !== null) {
+        wayHitCounts.set(
+          wayId,
+          (wayHitCounts.get(wayId) ?? 0) + 1
         );
 
-        selectedCandidate = sameWayCandidate ?? rankedCandidates[0];
-      } else {
-        selectedCandidate = rankedCandidates[0];
+        matchedSegments.set(
+          selectedCandidate.roadSubsegmentId,
+          selectedCandidate
+        );
       }
-    } else {
-      selectedCandidate = candidates[0];
     }
-    previousSelected = selectedCandidate;
 
-    matchedSegments.set(
-      selectedCandidate.roadSubsegmentId,
-      selectedCandidate
-    );
+    previousPoint = currentPoint;
+    previousSelected = selectedCandidate ?? null;
   }
 
-  return Array.from(matchedSegments.values());
+  return Array.from(matchedSegments.values()).filter(
+    (segment) =>
+      segment.osmWayId !== null &&
+      (wayHitCounts.get(segment.osmWayId) ?? 0) >= 2
+  );
 }

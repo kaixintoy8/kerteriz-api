@@ -65,28 +65,40 @@ sessionsReadRouter.get("/api/sessions", requireAuthUser, async (req, res) => {
       [numericUserId]
     );
 
+    
     const sessionRoadsResult = await pgPool.query<{
-    session_id: string;
-    road_segment_id: string;
-  }>(
-    `SELECT
-      srv.session_id,
-      'legacy:' || srv.road_segment_id::text AS road_segment_id
-    FROM session_road_visits srv
-    JOIN walking_sessions ws ON ws.id = srv.session_id
-    WHERE ws.user_id = $1
+      session_id: string;
+      road_segment_id: string;
+    }>(
+      `WITH all_session_roads AS (
+        SELECT
+          srv.session_id,
+          'legacy:' || srv.road_segment_id::text AS road_segment_id
+        FROM session_road_visits srv
+        JOIN walking_sessions ws ON ws.id = srv.session_id
+        WHERE ws.user_id = $1
 
-    UNION ALL
+        UNION
 
-    SELECT
-      srs.session_id,
-      'gps:' || rs.id::text AS road_segment_id
-    FROM session_road_subsegments srs
-    JOIN walking_sessions ws ON ws.id = srs.session_id
-    JOIN road_subsegments rs ON rs.id = srs.road_subsegment_id
-    WHERE ws.user_id = $1`,
-    [numericUserId]
-  );
+        SELECT
+          srs.session_id,
+          CASE
+            WHEN rs.source = 'openstreetmap'
+              AND rs.osm_way_id IS NOT NULL
+            THEN 'osm:' || rs.osm_way_id::text
+            ELSE 'gps:' || rs.id::text
+          END AS road_segment_id
+        FROM session_road_subsegments srs
+        JOIN walking_sessions ws ON ws.id = srs.session_id
+        JOIN road_subsegments rs ON rs.id = srs.road_subsegment_id
+        WHERE ws.user_id = $1
+          AND rs.source = 'openstreetmap'
+      )
+      SELECT DISTINCT session_id, road_segment_id
+      FROM all_session_roads`,
+      [numericUserId]
+    );
+
 
     const gpsPointsResult = await pgPool.query<{
   id: string;
@@ -144,6 +156,7 @@ for (const point of gpsPointsResult.rows) {
       roadsBySessionId.set(r.session_id, list);
     }
 
+    
     const visitsResult = await pgPool.query<{
       road_segment_id: string;
       road_name: string | null;
@@ -163,22 +176,29 @@ for (const point of gpsPointsResult.rows) {
 
         SELECT
           srs.session_id,
-          'gps:' || rs.id::text AS road_segment_id,
-          rs.road_name AS road_name
+          CASE
+            WHEN rs.source = 'openstreetmap'
+              AND rs.osm_way_id IS NOT NULL
+            THEN 'osm:' || rs.osm_way_id::text
+            ELSE 'gps:' || rs.id::text
+          END AS road_segment_id,
+          rs.road_name
         FROM session_road_subsegments srs
         JOIN walking_sessions ws ON ws.id = srs.session_id
         JOIN road_subsegments rs ON rs.id = srs.road_subsegment_id
         WHERE ws.user_id = $1
+          AND rs.source = 'openstreetmap'
       )
       SELECT
         road_segment_id,
-        road_name,
+        MIN(road_name) AS road_name,
         COUNT(DISTINCT session_id)::text AS session_count
       FROM all_visits
-      GROUP BY road_segment_id, road_name
+      GROUP BY road_segment_id
       ORDER BY road_segment_id ASC`,
       [numericUserId]
     );
+
 
     const sessions = sessionsResult.rows.map((row) => ({
       id: row.id,

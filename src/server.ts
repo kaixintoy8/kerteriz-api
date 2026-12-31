@@ -9,6 +9,7 @@ import { healthRouter } from "./routes/healthRoute";
 import { roadMatchRouter } from "./routes/roadMatchRoute";
 import { sessionsReadRouter } from "./routes/sessionsReadRoute";
 import { sessionSyncRouter } from "./routes/sessionSyncRoute";
+import { sessionDeleteRouter } from "./routes/sessionDeleteRoute";
 import type { ApiErrorResponse } from "./types/apiContracts";
 
 const app = express();
@@ -68,6 +69,7 @@ app.use(healthRouter);
 app.use(roadMatchRouter);
 app.use(sessionsReadRouter);
 app.use(sessionSyncRouter);
+app.use(sessionDeleteRouter);
 
 // 404 Handler
 app.use((_req, res) => {

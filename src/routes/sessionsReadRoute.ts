@@ -5,6 +5,35 @@ import type { ApiErrorResponse } from "../types/apiContracts";
 
 export const sessionsReadRouter = Router();
 
+interface RoadGeometryRow {
+  road_segment_id: string;
+  road_name: string | null;
+  geometry: unknown;
+}
+
+export function mapRoadGeometryRows(rows: RoadGeometryRow[]) {
+  const geometriesById = new Map<
+    string,
+    {
+      roadSegmentId: string;
+      roadName?: string;
+      geometry: unknown;
+    }
+  >();
+
+  for (const row of rows) {
+    if (!geometriesById.has(row.road_segment_id)) {
+      geometriesById.set(row.road_segment_id, {
+        roadSegmentId: row.road_segment_id,
+        roadName: row.road_name ?? undefined,
+        geometry: row.geometry,
+      });
+    }
+  }
+
+  return Array.from(geometriesById.values());
+}
+
 sessionsReadRouter.get("/api/sessions", requireAuthUser, async (req, res) => {
   const authUser = res.locals.authUser as { userId: number; username: string };
   const rawUserId = typeof req.query.userId === "string" ? req.query.userId.trim() : "";
@@ -92,7 +121,7 @@ sessionsReadRouter.get("/api/sessions", requireAuthUser, async (req, res) => {
         JOIN walking_sessions ws ON ws.id = srs.session_id
         JOIN road_subsegments rs ON rs.id = srs.road_subsegment_id
         WHERE ws.user_id = $1
-          AND rs.source = 'openstreetmap'
+          AND rs.source IN ('openstreetmap', 'gps')
       )
       SELECT DISTINCT session_id, road_segment_id
       FROM all_session_roads`,
@@ -187,7 +216,7 @@ for (const point of gpsPointsResult.rows) {
         JOIN walking_sessions ws ON ws.id = srs.session_id
         JOIN road_subsegments rs ON rs.id = srs.road_subsegment_id
         WHERE ws.user_id = $1
-          AND rs.source = 'openstreetmap'
+          AND rs.source IN ('openstreetmap', 'gps')
       )
       SELECT
         road_segment_id,
@@ -212,6 +241,14 @@ for (const point of gpsPointsResult.rows) {
         WHERE ws.user_id = $1
           AND rs.source = 'openstreetmap'
           AND rs.osm_way_id IS NOT NULL
+      ),
+      visited_gps_segments AS (
+        SELECT DISTINCT rs.id
+        FROM session_road_subsegments srs
+        JOIN walking_sessions ws ON ws.id = srs.session_id
+        JOIN road_subsegments rs ON rs.id = srs.road_subsegment_id
+        WHERE ws.user_id = $1
+          AND rs.source = 'gps'
       )
       SELECT
         'osm:' || rs.osm_way_id::text AS road_segment_id,
@@ -220,15 +257,27 @@ for (const point of gpsPointsResult.rows) {
       FROM road_subsegments rs
       JOIN visited_ways vw ON vw.osm_way_id = rs.osm_way_id
       WHERE rs.source = 'openstreetmap'
-      GROUP BY rs.osm_way_id`,
+      AND rs.id IN (
+        SELECT srs.road_subsegment_id
+        FROM session_road_subsegments srs
+        JOIN walking_sessions ws ON ws.id = srs.session_id
+        WHERE ws.user_id = $1
+      )
+      GROUP BY rs.osm_way_id
+
+      UNION ALL
+
+      SELECT
+         'gps:' || rs.id::text AS road_segment_id,
+         rs.road_name,
+         ST_AsGeoJSON(ST_LineMerge(rs.geom::geometry))::json AS geometry
+       FROM road_subsegments rs
+       JOIN visited_gps_segments vgs ON vgs.id = rs.id
+       WHERE rs.source = 'gps'`,
       [numericUserId]
     );
 
-    const roadGeometries = roadGeometriesResult.rows.map((row) => ({
-      roadSegmentId: row.road_segment_id,
-      roadName: row.road_name ?? undefined,
-      geometry: row.geometry,
-    }));
+    const roadGeometries = mapRoadGeometryRows(roadGeometriesResult.rows);
 
 
     const sessions = sessionsResult.rows.map((row) => ({

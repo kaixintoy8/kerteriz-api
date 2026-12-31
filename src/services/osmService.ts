@@ -1,7 +1,9 @@
-export interface OsmRoad {
+﻿export interface OsmRoad {
   osmWayId: number;
   roadName: string | null;
   highway: string;
+  tags: Record<string, string>;
+  nodes: number[];
   coordinates: Array<{
     latitude: number;
     longitude: number;
@@ -11,12 +13,8 @@ export interface OsmRoad {
 interface OverpassWay {
   type: "way";
   id: number;
-  tags?: {
-    name?: string;
-    highway?: string;
-    foot?: string;
-    access?: string;
-  };
+  nodes?: number[];
+  tags?: Record<string, string>;
   geometry?: Array<{
     lat: number;
     lon: number;
@@ -28,7 +26,6 @@ interface OverpassResponse {
 }
 
 const OVERPASS_URL = "https://overpass-api.de/api/interpreter";
-
 
 export async function fetchOsmRoads(
   south: number,
@@ -51,7 +48,7 @@ export async function fetchOsmRoads(
   const query = `
     [out:json][timeout:25];
     way["highway"](${south},${west},${north},${east});
-    out tags geom;
+    out body geom;
   `;
 
   const response = await fetch(OVERPASS_URL, {
@@ -72,16 +69,24 @@ export async function fetchOsmRoads(
   const data = (await response.json()) as OverpassResponse;
 
   return (data.elements ?? [])
-    .filter((way) => way.type === "way" && Boolean(way.tags?.highway))    
-    .filter((way) => Array.isArray(way.geometry) && way.geometry.length >= 2)
+    .filter(
+      (way) =>
+        way.type === "way" &&
+        Boolean(way.tags?.highway) &&
+        Array.isArray(way.nodes) &&
+        way.nodes.length >= 2 &&
+        Array.isArray(way.geometry) &&
+        way.geometry.length >= 2
+    )
     .map((way) => ({
       osmWayId: way.id,
       roadName: way.tags?.name?.trim() || null,
       highway: way.tags?.highway ?? "unknown",
+      tags: way.tags ?? {},
+      nodes: way.nodes ?? [],
       coordinates: (way.geometry ?? []).map((point) => ({
         latitude: point.lat,
         longitude: point.lon,
       })),
     }));
 }
-

@@ -106,30 +106,53 @@ export function rankRoadCandidates(
   movementBearing: number
 ): RoadMatchResult[] {
   return [...candidates].sort((a, b) => {
-    const aDirectionDifference = Math.min(
-      calculateBearingDifference(a.bearing, movementBearing),
-      calculateBearingDifference(
-        (a.bearing + 180) % 360,
-        movementBearing
-      )
+    return (
+      calculateRoadCandidateScore(a, movementBearing) -
+      calculateRoadCandidateScore(b, movementBearing)
     );
-
-    const bDirectionDifference = Math.min(
-      calculateBearingDifference(b.bearing, movementBearing),
-      calculateBearingDifference(
-        (b.bearing + 180) % 360,
-        movementBearing
-      )
-    );
-
-    const aScore =
-      a.distanceMeters * 2 + aDirectionDifference * 0.15;
-
-    const bScore =
-      b.distanceMeters * 2 + bDirectionDifference * 0.15;
-
-    return aScore - bScore;
   });
+}
+
+function calculateRoadCandidateScore(
+  candidate: RoadMatchResult,
+  movementBearing: number
+): number {
+  const directionDifference = Math.min(
+    calculateBearingDifference(candidate.bearing, movementBearing),
+    calculateBearingDifference(
+      (candidate.bearing + 180) % 360,
+      movementBearing
+    )
+  );
+
+  return candidate.distanceMeters * 2 + directionDifference * 0.15;
+}
+
+export function selectRoadCandidate(
+  candidates: RoadMatchResult[],
+  movementBearing: number,
+  previousSelected: RoadMatchResult | null
+): RoadMatchResult | null {
+  let selectedCandidate: RoadMatchResult | null = null;
+  let lowestScore = Number.POSITIVE_INFINITY;
+
+  for (const candidate of candidates) {
+    const continuityPenalty =
+      previousSelected?.osmWayId &&
+      candidate.osmWayId === previousSelected.osmWayId
+        ? 0
+        : 8;
+    const score =
+      calculateRoadCandidateScore(candidate, movementBearing) +
+      continuityPenalty;
+
+    if (score < lowestScore) {
+      lowestScore = score;
+      selectedCandidate = candidate;
+    }
+  }
+
+  return selectedCandidate;
 }
 
 export async function matchGpsRoute(
@@ -223,29 +246,11 @@ export async function matchGpsRoute(
       currentPoint
     );
 
-    const rankedCandidates = rankRoadCandidates(
+    const selectedCandidate = selectRoadCandidate(
       candidates,
-      movementBearing
+      movementBearing,
+      previousSelected
     );
-
-    const selectedCandidate = [...rankedCandidates].sort((a, b) => {
-      const aContinuityPenalty =
-        previousSelected?.osmWayId &&
-        a.osmWayId === previousSelected.osmWayId
-          ? 0
-          : 8;
-
-      const bContinuityPenalty =
-        previousSelected?.osmWayId &&
-        b.osmWayId === previousSelected.osmWayId
-          ? 0
-          : 8;
-
-      return (
-        a.distanceMeters * 2 + aContinuityPenalty -
-        (b.distanceMeters * 2 + bContinuityPenalty)
-      );
-    })[0];
 
     if (selectedCandidate) {
       const wayId = selectedCandidate.osmWayId;

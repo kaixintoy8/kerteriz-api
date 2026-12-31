@@ -4,6 +4,7 @@ import { Router } from "express";
 import { pgPool } from "../db/pg";
 import { requireAuthUser } from "./authRoute";
 import type {
+  ApiGpsPoint,
   ApiErrorResponse,
   SyncSessionRequest,
   SyncSessionResponse,
@@ -16,6 +17,38 @@ const ALLOWED_STATUSES = new Set(["active", "paused", "completed", "finished"]);
 function isValidIsoDate(value: unknown): value is string {
   if (typeof value !== "string" || !value.trim()) return false;
   return Number.isFinite(Date.parse(value));
+}
+
+type ValidGpsPoint = Pick<
+  ApiGpsPoint,
+  "id" | "latitude" | "longitude" | "accuracyMeters" | "timestamp"
+>;
+
+function isValidGpsPoint(point: unknown): point is ValidGpsPoint {
+  if (typeof point !== "object" || point === null) return false;
+
+  const candidate = point as Partial<ValidGpsPoint>;
+
+  return (
+    typeof candidate.id === "string" &&
+    typeof candidate.latitude === "number" &&
+    Number.isFinite(candidate.latitude) &&
+    candidate.latitude >= -90 &&
+    candidate.latitude <= 90 &&
+    typeof candidate.longitude === "number" &&
+    Number.isFinite(candidate.longitude) &&
+    candidate.longitude >= -180 &&
+    candidate.longitude <= 180 &&
+    typeof candidate.accuracyMeters === "number" &&
+    Number.isFinite(candidate.accuracyMeters) &&
+    candidate.accuracyMeters >= 0 &&
+    candidate.accuracyMeters <= 25 &&
+    isValidIsoDate(candidate.timestamp)
+  );
+}
+
+export function filterValidGpsPoints(points: unknown[]): ValidGpsPoint[] {
+  return points.filter(isValidGpsPoint);
 }
 
 sessionSyncRouter.post("/api/sessions/sync", requireAuthUser, async (req, res) => {
@@ -166,7 +199,7 @@ if (isDuplicate) {
   return;
 }
 
-    await client.query(
+    const saved = await client.query(
     `INSERT INTO walking_sessions (
       id, user_id, started_at, ended_at, status,
       distance_meters, duration_seconds, synced, title
@@ -179,7 +212,8 @@ if (isDuplicate) {
       duration_seconds = EXCLUDED.duration_seconds,
       synced = TRUE,
       title = COALESCE(EXCLUDED.title, walking_sessions.title)
-    WHERE walking_sessions.user_id = $2`,
+    WHERE walking_sessions.user_id = $2 
+    RETURNING id`,
     [
       sessionId,
       numericUserId,
@@ -191,58 +225,49 @@ if (isDuplicate) {
       body.session.title?.trim() || null,
     ]
   );
-    const gpsPoints = Array.isArray(body.points) ? body.points : [];
 
-for (const point of gpsPoints) {
-  if (
-    !point ||
-    typeof point.id !== "string" ||
-    typeof point.latitude !== "number" ||
-    typeof point.longitude !== "number" ||
-    !isValidIsoDate(point.timestamp)
-  ) {
-    continue;
-  }
+    if (saved.rowCount === 0) {
+      await client.query("ROLLBACK");
+      res.status(403).json({
+        ok: false,
+        error: {
+          code: "FORBIDDEN_USER_SCOPE",
+          message: "Bu oturum başka bir kullanıcıya ait.",
+        },
+      });
+      return;
+    }
 
-  if (
-    point.latitude < -90 ||
-    point.latitude > 90 ||
-    point.longitude < -180 ||
-    point.longitude > 180
-  ) {
-    continue;
-  }
+    const gpsPoints = filterValidGpsPoints(
+      Array.isArray(body.points) ? body.points : []
+    );
 
-  await client.query(
-    `INSERT INTO gps_points (
-       session_id,
-       client_point_id,
-       latitude,
-       longitude,
-       recorded_at,
-       accuracy_meters
-     )
-     VALUES ($1, $2, $3, $4, $5::timestamptz, $6)
-     ON CONFLICT (session_id, client_point_id) DO NOTHING`,
-    [
-      sessionId,
-      point.id,
-      point.latitude,
-      point.longitude,
-      point.timestamp,
-      point.accuracyMeters ?? null,
-    ]
-  );
-}
+    for (const point of gpsPoints) {
+      await client.query(
+        `INSERT INTO gps_points (
+           session_id,
+           client_point_id,
+           latitude,
+           longitude,
+           recorded_at,
+           accuracy_meters
+         )
+         VALUES ($1, $2, $3, $4, $5::timestamptz, $6)
+         ON CONFLICT (session_id, client_point_id) DO NOTHING`,
+        [
+          sessionId,
+          point.id,
+          point.latitude,
+          point.longitude,
+          point.timestamp,
+          point.accuracyMeters,
+        ]
+      );
+    }
 
 // GPS rotasını OSM yol parçalarıyla eşleştir.
 const matchedOsmSegments = await matchGpsRoute(
-  gpsPoints.map((point) => ({
-    latitude: point.latitude,
-    longitude: point.longitude,
-    accuracyMeters: point.accuracyMeters,
-    timestamp: point.timestamp,
-  })),
+  gpsPoints,
   client
 );
 
@@ -261,15 +286,9 @@ for (const segment of matchedOsmSegments) {
   );
 }
     // GPS noktalarından yol segmentleri oluştur ve oturumla ilişkilendir.
-    const savedGpsSegments = await saveGpsFallbackSegments(
-      client,
-      gpsPoints.map((point) => ({
-        latitude: point.latitude,
-        longitude: point.longitude,
-        accuracyMeters: point.accuracyMeters,
-        timestamp: point.timestamp,
-      }))
-    );
+        const savedGpsSegments = matchedOsmSegments.length === 0
+      ? await saveGpsFallbackSegments(client, gpsPoints)
+      : [];
 
     for (const segment of savedGpsSegments) {
       await client.query(

@@ -253,7 +253,7 @@ for (const point of gpsPointsResult.rows) {
       SELECT
         'osm:' || rs.osm_way_id::text AS road_segment_id,
         MIN(rs.road_name) AS road_name,
-        ST_AsGeoJSON(ST_LineMerge(ST_Collect(rs.geom)))::json AS geometry
+      ST_AsGeoJSON(ST_LineMerge(ST_Collect(rs.geom::geometry)))::json AS geometry      
       FROM road_subsegments rs
       JOIN visited_ways vw ON vw.osm_way_id = rs.osm_way_id
       WHERE rs.source = 'openstreetmap'

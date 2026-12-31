@@ -211,10 +211,11 @@ for (const point of gpsPointsResult.rows) {
             THEN 'osm:' || rs.osm_way_id::text
             ELSE 'gps:' || rs.id::text
           END AS road_segment_id,
-          rs.road_name
+          COALESCE(NULLIF(BTRIM(rs.road_name), ''), NULLIF(BTRIM(ow.road_name), '')) AS road_name
         FROM session_road_subsegments srs
         JOIN walking_sessions ws ON ws.id = srs.session_id
         JOIN road_subsegments rs ON rs.id = srs.road_subsegment_id
+        LEFT JOIN osm_ways ow ON ow.osm_way_id = rs.osm_way_id
         WHERE ws.user_id = $1
           AND rs.source IN ('openstreetmap', 'gps')
       )
@@ -252,10 +253,11 @@ for (const point of gpsPointsResult.rows) {
       )
       SELECT
         'osm:' || rs.osm_way_id::text AS road_segment_id,
-        MIN(rs.road_name) AS road_name,
+        MIN(COALESCE(NULLIF(BTRIM(rs.road_name), ''), NULLIF(BTRIM(ow.road_name), ''))) AS road_name,
       ST_AsGeoJSON(ST_LineMerge(ST_Collect(rs.geom::geometry)))::json AS geometry      
       FROM road_subsegments rs
       JOIN visited_ways vw ON vw.osm_way_id = rs.osm_way_id
+      LEFT JOIN osm_ways ow ON ow.osm_way_id = rs.osm_way_id
       WHERE rs.source = 'openstreetmap'
       AND rs.id IN (
         SELECT srs.road_subsegment_id
